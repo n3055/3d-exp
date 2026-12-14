@@ -36,6 +36,7 @@ import {
 } from 'three/tsl';
 import { WORLD_W, WORLD_D, BASE_ELEVATION_M, METERS_PER_UNIT } from './peaks.js';
 import { TEX_W, TEX_H } from './terrain.js';
+import { computeSkyScattering, applyDistantSkyline } from './sky.js';
 
 export const EFFECT_PRESETS = [
   { id: 'natural', label: 'Natural', mode: 0, strength: 0, dither: 0 },
@@ -62,17 +63,14 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
   };
 
   const hash2 = Fn(([p]) => fract(sin(dot(p, vec2(127.1, 311.7))).mul(43758.5453123)));
-  const hash3 = Fn(([p]) => fract(sin(dot(p, vec3(127.1, 311.7, 74.7))).mul(43758.5453123)));
 
   const noise2 = Fn(([p]) => {
     const i = floor(p);
     const f = fract(p);
     const u = f.mul(f).mul(f).mul(f.mul(f.mul(6.0).sub(15.0)).add(10.0));
-    return mix(
-      mix(hash2(i), hash2(i.add(vec2(1.0, 0.0))), u.x),
-      mix(hash2(i.add(vec2(0.0, 1.0))), hash2(i.add(vec2(1.0, 1.0))), u.x),
-      u.y
-    );
+    const d0 = dot(i, vec2(127.1, 311.7));
+    const s = fract(sin(vec4(d0, d0.add(127.1), d0.add(311.7), d0.add(438.8))).mul(43758.5453123));
+    return mix(mix(s.x, s.y, u.x), mix(s.z, s.w, u.x), u.y);
   });
 
   const noise2Grad = Fn(([p]) => {
@@ -81,15 +79,13 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
     const u = f.mul(f).mul(f).mul(f.mul(f.mul(6.0).sub(15.0)).add(10.0));
     const du = f.mul(f).mul(30.0).mul(f.mul(f.sub(2.0)).add(1.0));
 
-    const a = hash2(i);
-    const b = hash2(i.add(vec2(1.0, 0.0)));
-    const c = hash2(i.add(vec2(0.0, 1.0)));
-    const d = hash2(i.add(vec2(1.0, 1.0)));
+    const d0 = dot(i, vec2(127.1, 311.7));
+    const s = fract(sin(vec4(d0, d0.add(127.1), d0.add(311.7), d0.add(438.8))).mul(43758.5453123));
 
-    const k0 = a;
-    const k1 = b.sub(a);
-    const k2 = c.sub(a);
-    const k3 = a.sub(b).sub(c).add(d);
+    const k0 = s.x;
+    const k1 = s.y.sub(s.x);
+    const k2 = s.z.sub(s.x);
+    const k3 = s.x.sub(s.y).sub(s.z).add(s.w);
 
     const val = k0.add(k1.mul(u.x)).add(k2.mul(u.y)).add(k3.mul(u.x).mul(u.y));
     const gx = du.x.mul(k1.add(k3.mul(u.y)));
@@ -98,21 +94,25 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
     return vec3(val, gx, gz);
   });
 
-  // Smooth 3D quintic value noise with analytical derivatives: vec4(val, d/dx, d/dy, d/dz)
+  // Vectorized 3D quintic value noise with analytical derivatives: vec4(val, d/dx, d/dy, d/dz)
   const noise3Grad = Fn(([p]) => {
     const i = floor(p);
     const f = fract(p);
     const u = f.mul(f).mul(f).mul(f.mul(f.mul(6.0).sub(15.0)).add(10.0));
     const du = f.mul(f).mul(30.0).mul(f.mul(f.sub(2.0)).add(1.0));
 
-    const n000 = hash3(i);
-    const n100 = hash3(i.add(vec3(1.0, 0.0, 0.0)));
-    const n010 = hash3(i.add(vec3(0.0, 1.0, 0.0)));
-    const n110 = hash3(i.add(vec3(1.0, 1.0, 0.0)));
-    const n001 = hash3(i.add(vec3(0.0, 0.0, 1.0)));
-    const n101 = hash3(i.add(vec3(1.0, 0.0, 1.0)));
-    const n011 = hash3(i.add(vec3(0.0, 1.0, 1.0)));
-    const n111 = hash3(i.add(vec3(1.0, 1.0, 1.0)));
+    const d0 = dot(i, vec3(127.1, 311.7, 74.7));
+    const sA = fract(sin(vec4(d0, d0.add(127.1), d0.add(311.7), d0.add(438.8))).mul(43758.5453123));
+    const sB = fract(sin(vec4(d0.add(74.7), d0.add(201.8), d0.add(386.4), d0.add(513.5))).mul(43758.5453123));
+
+    const n000 = sA.x;
+    const n100 = sA.y;
+    const n010 = sA.z;
+    const n110 = sA.w;
+    const n001 = sB.x;
+    const n101 = sB.y;
+    const n011 = sB.z;
+    const n111 = sB.w;
 
     const k0 = n000;
     const k1 = n100.sub(n000);
@@ -324,11 +324,33 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
     const horizonMix = clamp(max(fogFactor, float(1.0).sub(borderKeep)), 0.0, 1.0);
 
     const rayDir = normalize(positionWorld.sub(cameraPosition));
-    const rayUp = clamp(rayDir.y, 0.0, 1.0);
-    const raySkyBase = mix(skyUniforms.uSkyZenith, skyUniforms.uSkyHorizon, pow(float(1.0).sub(rayUp), 2.8));
-    const rayBelow = smoothstep(-0.01, -0.35, rayDir.y);
-    const exactSkyAtRay = mix(raySkyBase, skyUniforms.uSkyHorizon.mul(0.78), rayBelow);
-    const hazeColor = mix(exactSkyAtRay, skyUniforms.uSkyHorizon, float(0.15).mul(borderKeep));
+    const exactSkyAtRay = computeSkyScattering(
+      rayDir,
+      skyUniforms.uSunDir,
+      skyUniforms.uPhase,
+      skyUniforms.uSkyZenith,
+      skyUniforms.uSkyHorizon
+    ).toVar();
+
+    // Seamless 360° distant skyline across the far terrain border
+    If(horizonMix.greaterThan(0.02), () => {
+      exactSkyAtRay.assign(
+        mix(
+          exactSkyAtRay,
+          applyDistantSkyline(
+            rayDir,
+            exactSkyAtRay,
+            skyUniforms.uSunDir,
+            skyUniforms.uPhase,
+            skyUniforms.uSkyZenith,
+            skyUniforms.uSkyHorizon
+          ),
+          smoothstep(0.35, 0.98, float(1.0).sub(borderKeep))
+        )
+      );
+    });
+
+    const hazeColor = mix(exactSkyAtRay, skyUniforms.uSkyHorizon, float(0.12).mul(borderKeep));
 
     // 3D rock & strata detail (single-pass analytical gradient, skipped on border/far terrain)
     const pos3 = vec3(xz.x, h, xz.y);
@@ -419,7 +441,7 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
 
       const albedo = mix(rockCol, snowCol, snowMask);
 
-      // 12-step quadratic Soft Heightfield Ray-Marched Terrain Self-Shadows with early-out
+      // 16-step quadratic Soft Heightfield Ray-Marched Terrain Self-Shadows with early-out
       const sunDir = normalize(skyUniforms.uSunDir);
       const moonDir = normalize(skyUniforms.uMoonDir);
       const sunVis = smoothstep(-0.03, 0.05, sunDir.y);
@@ -430,16 +452,16 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
         const sunHRate = max(sunDir.y, 0.035);
         const sAcc = float(1.0).toVar();
 
-        Loop(12, ({ i }) => {
+        Loop(16, ({ i }) => {
           const fi = float(i).add(1.0);
-          const dist = fi.mul(0.30).add(fi.mul(fi).mul(0.145));
+          const dist = fi.mul(0.24).add(fi.mul(fi).mul(0.082));
           const sampleXZ = xz.add(sunXZ.mul(dist));
           const rayUV = worldToUV(sampleXZ);
           const terrainH = textureLevel(terrainTexture, rayUV, 0).r;
           const rayH = h.add(0.06).add(sunHRate.mul(dist));
           const penumbra = rayH.sub(terrainH).mul(3.4).div(max(dist, 0.35));
           sAcc.assign(min(sAcc, clamp(penumbra, 0.0, 1.0)));
-          If(sAcc.lessThanEqual(0.01), () => {
+          If(sAcc.lessThanEqual(0.005), () => {
             Break();
           });
         });

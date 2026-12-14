@@ -535,8 +535,8 @@ export function buildTerrainField(renderer, segments) {
 export function buildTerrainChunks(segments, peaks, material) {
   const COLS = 8;
   const ROWS = 5;
-  const SEG_X = 72;
-  const SEG_Z = 72;
+  const SEG_X = 128;
+  const SEG_Z = 128;
   const chunkW = WORLD_W / COLS;
   const chunkD = WORLD_D / ROWS;
 

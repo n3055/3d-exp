@@ -82,9 +82,8 @@ async function init() {
     antialias: true,
     powerPreference: 'high-performance'
   });
-  const maxDpr = Math.min(window.devicePixelRatio || 1, 1.5);
-  let activeDpr = maxDpr;
-  renderer.setPixelRatio(activeDpr);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  renderer.setPixelRatio(dpr);
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.05;
@@ -110,7 +109,7 @@ async function init() {
   // 5. GPU Compute Shader Terrain Heightfield (or WebGL2 DataTexture fallback)
   const terrainField = buildTerrainField(renderer, segments);
 
-  // 6. Frustum-Culled Mathematical Range Chunks + TSL Material
+  // 6. Frustum-Culled Mathematical Range Chunks (full 1024x640 density) + TSL Material
   const mountainMat = createMountainMaterial(
     terrainField.texture,
     sky.uniforms,
@@ -118,14 +117,14 @@ async function init() {
     terrainField.texH
   );
   mountainMat.setTreatment(initialTreatment);
-  mountainMat.setDpr(activeDpr);
+  mountainMat.setDpr(dpr);
 
   const terrainGroup = buildTerrainChunks(segments, peaks, mountainMat.material);
   scene.add(terrainGroup);
 
-  // 7. Post-processing RenderPipeline (2x MSAA, only used when Glow/Mix bloom is active)
+  // 7. Post-processing RenderPipeline (4x MSAA, only used when Glow/Mix bloom is active)
   const renderPipeline = new THREE.RenderPipeline(renderer);
-  const scenePass = pass(scene, camera, { samples: 2 });
+  const scenePass = pass(scene, camera, { samples: 4 });
   const scenePassColor = scenePass.getTextureNode('output');
 
   const bloomPass = bloom(scenePassColor);
@@ -390,20 +389,15 @@ async function init() {
   });
 
   // 11. Resize handling
-  function applyDpr(nextDpr) {
-    activeDpr = nextDpr;
-    renderer.setPixelRatio(nextDpr);
-    renderer.setSize(window.innerWidth, window.innerHeight, false);
-    mountainMat.setDpr(nextDpr);
-  }
-
   function handleResize() {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    const nextMax = Math.min(window.devicePixelRatio || 1, 1.5);
+    const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
-    applyDpr(Math.min(activeDpr, nextMax));
+    renderer.setPixelRatio(nextDpr);
+    renderer.setSize(w, h, false);
+    mountainMat.setDpr(nextDpr);
   }
   window.addEventListener('resize', handleResize);
 
@@ -412,8 +406,6 @@ async function init() {
   let fpsFrames = 0;
   let fpsAccum = 0;
   let smoothFrameMs = 16.6;
-  let lowFpsStreak = 0;
-  let highFpsStreak = 0;
 
   renderer.setAnimationLoop((now) => {
     const dt = Math.min((now - lastTime) * 0.001, 0.1);
@@ -441,34 +433,13 @@ async function init() {
 
     if (fpsAccum >= 0.35) {
       const fps = Math.round(fpsFrames / fpsAccum);
-      const currentMaxDpr = Math.min(window.devicePixelRatio || 1, 1.5);
-
-      // Adaptive resolution scaling if GPU struggles
-      if (smoothFrameMs > 26 && activeDpr > 0.85) {
-        lowFpsStreak++;
-        highFpsStreak = 0;
-        if (lowFpsStreak >= 2) {
-          applyDpr(Math.max(0.85, Number((activeDpr - 0.25).toFixed(2))));
-          lowFpsStreak = 0;
-        }
-      } else if (smoothFrameMs < 17.5 && activeDpr < currentMaxDpr) {
-        highFpsStreak++;
-        lowFpsStreak = 0;
-        if (highFpsStreak >= 6) {
-          applyDpr(Math.min(currentMaxDpr, Number((activeDpr + 0.25).toFixed(2))));
-          highFpsStreak = 0;
-        }
-      } else {
-        lowFpsStreak = 0;
-        highFpsStreak = 0;
-      }
-
+      const currentDpr = Math.min(window.devicePixelRatio || 1, 2);
       const activePeak = peaks[activePeakIndex];
       hud.setTelemetry({
         fps,
         frameMs: smoothFrameMs,
-        width: Math.round(window.innerWidth * activeDpr),
-        height: Math.round(window.innerHeight * activeDpr),
+        width: Math.round(window.innerWidth * currentDpr),
+        height: Math.round(window.innerHeight * currentDpr),
         distanceKm: nav.getActiveDistance() * 0.1,
         rangeLabel: isOverview ? 'All 14' : activePeak.range
       });
