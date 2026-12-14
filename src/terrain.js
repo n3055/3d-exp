@@ -171,9 +171,37 @@ function smaxJS(a, b, k) {
 }
 
 /**
+ * Precompute segment invariants and influence bounding boxes for fast CPU evaluation.
+ */
+function ensurePreparedSegments(segments) {
+  if (segments._prepared) return segments;
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    const abx = s.x1 - s.x0;
+    const abz = s.z1 - s.z0;
+    const abLen = Math.max(Math.hypot(abx, abz), 0.001);
+    const maxFlank = Math.max(s.flankL, s.flankR);
+    const pad = maxFlank * 5.8;
+    s._abx = abx;
+    s._abz = abz;
+    s._abLen = abLen;
+    s._ux = abx / abLen;
+    s._uz = abz / abLen;
+    s._endFlank = 0.58 * (s.flankL + s.flankR);
+    s._minX = Math.min(s.x0, s.x1) - pad;
+    s._maxX = Math.max(s.x0, s.x1) + pad;
+    s._minZ = Math.min(s.z0, s.z1) - pad;
+    s._maxZ = Math.max(s.z0, s.z1) + pad;
+  }
+  segments._prepared = true;
+  return segments;
+}
+
+/**
  * Deterministic CPU evaluation matching the GPU compute shader.
  */
 export function evaluateTerrainCPU(wx, wz, segments) {
+  ensurePreparedSegments(segments);
   let baseH = 0.0;
   let crestAcc = 0.0;
 
@@ -186,24 +214,25 @@ export function evaluateTerrainCPU(wx, wz, segments) {
 
   for (let i = 0; i < segments.length; i++) {
     const s = segments[i];
-    const abx = s.x1 - s.x0;
-    const abz = s.z1 - s.z0;
-    const abLen = Math.max(Math.hypot(abx, abz), 0.001);
-    const ux = abx / abLen;
-    const uz = abz / abLen;
+    if (px < s._minX || px > s._maxX || pz < s._minZ || pz > s._maxZ) continue;
+
+    const abLen = s._abLen;
+    const ux = s._ux;
+    const uz = s._uz;
 
     const rx = px - s.x0;
     const rz = pz - s.z0;
     const along = rx * ux + rz * uz;
-    const t = Math.max(0, Math.min(1, along / abLen));
+    const t = along <= 0 ? 0 : along >= abLen ? 1 : along / abLen;
     const perp = -rx * uz + rz * ux;
     const beyond = Math.abs(along - t * abLen);
 
     const flank = perp < 0 ? s.flankL : s.flankR;
-    const endFlank = 0.58 * (s.flankL + s.flankR);
     const dnPerp = perp / flank;
-    const dnBeyond = beyond / endFlank;
-    const d = Math.sqrt(dnPerp * dnPerp + dnBeyond * dnBeyond + 0.006);
+    const dnBeyond = beyond / s._endFlank;
+    const dSq = dnPerp * dnPerp + dnBeyond * dnBeyond + 0.006;
+    if (dSq > 36.0) continue;
+    const d = Math.sqrt(dSq);
 
     const ridgeBaseH = s.h0 + (s.h1 - s.h0) * t;
     const atten = Math.exp(-0.96 * Math.pow(d, 0.89)) / (1.0 + 0.22 * d * d);
@@ -465,27 +494,30 @@ export function buildTerrainField(renderer, segments) {
     })().compute(TEX_W * TEX_H, [64]);
 
     renderer.compute(computeTerrain);
-    return { texture: storageTexture, usedCompute: true };
+    return { texture: storageTexture, usedCompute: true, texW: TEX_W, texH: TEX_H };
   }
 
-  // Deterministic CPU fallback for WebGL2
-  const data = new Float32Array(TEX_W * TEX_H * 4);
-  for (let iy = 0; iy < TEX_H; iy++) {
-    const v = (iy + 0.5) / TEX_H;
+  // Deterministic CPU fallback for WebGL2 (1024x768 HalfFloat for fast startup & filtering)
+  const fbW = 1024;
+  const fbH = 768;
+  const data = new Uint16Array(fbW * fbH * 4);
+  const toHalf = THREE.DataUtils.toHalfFloat;
+  for (let iy = 0; iy < fbH; iy++) {
+    const v = (iy + 0.5) / fbH;
     const wz = (v - 0.5) * WORLD_D;
-    for (let ix = 0; ix < TEX_W; ix++) {
-      const u = (ix + 0.5) / TEX_W;
+    for (let ix = 0; ix < fbW; ix++) {
+      const u = (ix + 0.5) / fbW;
       const wx = (u - 0.5) * WORLD_W;
       const sample = evaluateTerrainCPU(wx, wz, segments);
-      const idx = (iy * TEX_W + ix) * 4;
-      data[idx + 0] = sample.height;
-      data[idx + 1] = sample.crest;
-      data[idx + 2] = sample.gully;
-      data[idx + 3] = sample.snowBias;
+      const idx = (iy * fbW + ix) * 4;
+      data[idx + 0] = toHalf(sample.height);
+      data[idx + 1] = toHalf(sample.crest);
+      data[idx + 2] = toHalf(sample.gully);
+      data[idx + 3] = toHalf(sample.snowBias);
     }
   }
 
-  const dataTexture = new THREE.DataTexture(data, TEX_W, TEX_H, THREE.RGBAFormat, THREE.FloatType);
+  const dataTexture = new THREE.DataTexture(data, fbW, fbH, THREE.RGBAFormat, THREE.HalfFloatType);
   dataTexture.magFilter = THREE.LinearFilter;
   dataTexture.minFilter = THREE.LinearFilter;
   dataTexture.wrapS = THREE.ClampToEdgeWrapping;
@@ -493,5 +525,70 @@ export function buildTerrainField(renderer, segments) {
   dataTexture.flipY = false;
   dataTexture.needsUpdate = true;
 
-  return { texture: dataTexture, usedCompute: false };
+  return { texture: dataTexture, usedCompute: false, texW: fbW, texH: fbH };
+}
+
+/**
+ * Split the range into an 8x5 grid of frustum-culled terrain chunks with accurate
+ * world-space bounding volumes so off-screen mountains are skipped completely.
+ */
+export function buildTerrainChunks(segments, peaks, material) {
+  const COLS = 8;
+  const ROWS = 5;
+  const SEG_X = 72;
+  const SEG_Z = 72;
+  const chunkW = WORLD_W / COLS;
+  const chunkD = WORLD_D / ROWS;
+
+  const group = new THREE.Group();
+  group.name = 'terrain-chunks';
+
+  for (let row = 0; row < ROWS; row++) {
+    const minZ = -WORLD_D * 0.5 + row * chunkD;
+    const cz = minZ + chunkD * 0.5;
+
+    for (let col = 0; col < COLS; col++) {
+      const minX = -WORLD_W * 0.5 + col * chunkW;
+      const cx = minX + chunkW * 0.5;
+
+      let maxH = 1.0;
+      for (let sz = 0; sz <= 6; sz++) {
+        const wz = minZ + (sz / 6) * chunkD;
+        for (let sx = 0; sx <= 6; sx++) {
+          const wx = minX + (sx / 6) * chunkW;
+          const h = evaluateTerrainCPU(wx, wz, segments).height;
+          if (h > maxH) maxH = h;
+        }
+      }
+
+      for (const p of peaks) {
+        if (
+          p.worldX >= minX - 4 &&
+          p.worldX <= minX + chunkW + 4 &&
+          p.worldZ >= minZ - 4 &&
+          p.worldZ <= minZ + chunkD + 4 &&
+          p.worldY > maxH
+        ) {
+          maxH = p.worldY;
+        }
+      }
+
+      const geo = new THREE.PlaneGeometry(chunkW, chunkD, SEG_X, SEG_Z);
+      geo.rotateX(-Math.PI / 2);
+      geo.translate(cx, 0, cz);
+
+      geo.boundingBox = new THREE.Box3(
+        new THREE.Vector3(minX, -0.5, minZ),
+        new THREE.Vector3(minX + chunkW, maxH + 1.5, minZ + chunkD)
+      );
+      geo.boundingSphere = new THREE.Sphere();
+      geo.boundingBox.getBoundingSphere(geo.boundingSphere);
+
+      const mesh = new THREE.Mesh(geo, material);
+      mesh.frustumCulled = true;
+      group.add(mesh);
+    }
+  }
+
+  return group;
 }

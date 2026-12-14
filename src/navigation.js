@@ -134,14 +134,18 @@ export function createNavigationController({
     onOverview?.();
   }
 
+  let pinsDirty = true;
+
   function setActivePin(activeId) {
     for (const [id, entry] of pinMap.entries()) {
       entry.el.classList.toggle('is-active', id === activeId);
     }
+    pinsDirty = true;
   }
 
   function setPinsVisible(visible) {
     pinsLayer.classList.toggle('is-hidden', !visible);
+    if (visible) pinsDirty = true;
   }
 
   // Keyboard flight state (WASD / QE)
@@ -160,7 +164,17 @@ export function createNavigationController({
 
   const fwdVec = new THREE.Vector3();
   const rightVec = new THREE.Vector3();
+  const deltaVec = new THREE.Vector3();
   const projVec = new THREE.Vector3();
+
+  let lastFloorX = Infinity;
+  let lastFloorZ = Infinity;
+  let lastTerrainFloor = 1.8;
+
+  const lastCamPos = new THREE.Vector3(Infinity, Infinity, Infinity);
+  const lastTargetPos = new THREE.Vector3(Infinity, Infinity, Infinity);
+  let lastViewW = 0;
+  let lastViewH = 0;
 
   function update(dt, width, height) {
     // 1. Active smooth camera flight
@@ -186,16 +200,16 @@ export function createNavigationController({
       if (fwdVec.lengthSq() > 1e-6) fwdVec.normalize();
       rightVec.crossVectors(fwdVec, camera.up).normalize();
 
-      const delta = new THREE.Vector3();
-      if (pressedKeys.has('KeyW')) delta.addScaledVector(fwdVec, speed);
-      if (pressedKeys.has('KeyS')) delta.addScaledVector(fwdVec, -speed);
-      if (pressedKeys.has('KeyD')) delta.addScaledVector(rightVec, speed);
-      if (pressedKeys.has('KeyA')) delta.addScaledVector(rightVec, -speed);
-      if (pressedKeys.has('KeyE')) delta.y += speed * 0.65;
-      if (pressedKeys.has('KeyQ')) delta.y -= speed * 0.65;
+      deltaVec.set(0, 0, 0);
+      if (pressedKeys.has('KeyW')) deltaVec.addScaledVector(fwdVec, speed);
+      if (pressedKeys.has('KeyS')) deltaVec.addScaledVector(fwdVec, -speed);
+      if (pressedKeys.has('KeyD')) deltaVec.addScaledVector(rightVec, speed);
+      if (pressedKeys.has('KeyA')) deltaVec.addScaledVector(rightVec, -speed);
+      if (pressedKeys.has('KeyE')) deltaVec.y += speed * 0.65;
+      if (pressedKeys.has('KeyQ')) deltaVec.y -= speed * 0.65;
 
-      camera.position.add(delta);
-      controls.target.add(delta);
+      camera.position.add(deltaVec);
+      controls.target.add(deltaVec);
     }
 
     // 3. Clamp target inside range & protect camera from clipping under terrain
@@ -205,13 +219,36 @@ export function createNavigationController({
 
     controls.update();
 
-    const terrainFloor = sampleHeightAt(camera.position.x, camera.position.z) + 1.8;
-    if (camera.position.y < terrainFloor) {
-      camera.position.y = terrainFloor;
+    if (camera.position.y < 44) {
+      if (
+        Math.abs(camera.position.x - lastFloorX) > 0.08 ||
+        Math.abs(camera.position.z - lastFloorZ) > 0.08
+      ) {
+        lastFloorX = camera.position.x;
+        lastFloorZ = camera.position.z;
+        lastTerrainFloor = sampleHeightAt(lastFloorX, lastFloorZ) + 1.8;
+      }
+      if (camera.position.y < lastTerrainFloor) {
+        camera.position.y = lastTerrainFloor;
+      }
     }
 
-    // 4. Project all 14 summit markers to screen space with smart overlap avoidance
-    if (!pinsLayer.classList.contains('is-hidden')) {
+    // 4. Project all 14 summit markers only when camera or viewport changes
+    const camMoved =
+      pinsDirty ||
+      width !== lastViewW ||
+      height !== lastViewH ||
+      camera.position.distanceToSquared(lastCamPos) > 1e-6 ||
+      controls.target.distanceToSquared(lastTargetPos) > 1e-6;
+
+    if (camMoved && !pinsLayer.classList.contains('is-hidden')) {
+      lastCamPos.copy(camera.position);
+      lastTargetPos.copy(controls.target);
+      lastViewW = width;
+      lastViewH = height;
+      pinsDirty = false;
+      camera.updateMatrixWorld();
+
       const visiblePins = [];
       for (const { peak, el } of pinMap.values()) {
         projVec.set(peak.worldX, peak.worldY + 1.1, peak.worldZ);
