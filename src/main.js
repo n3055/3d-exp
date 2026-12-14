@@ -119,8 +119,8 @@ async function init() {
   mountainMat.setTreatment(initialTreatment);
   mountainMat.setDpr(dpr);
 
-  const terrainGroup = buildTerrainChunks(segments, peaks, mountainMat.material);
-  scene.add(terrainGroup);
+  const terrainChunks = buildTerrainChunks(segments, peaks, mountainMat.material);
+  scene.add(terrainChunks.group);
 
   // 7. Post-processing RenderPipeline (4x MSAA, only used when Glow/Mix bloom is active)
   const renderPipeline = new THREE.RenderPipeline(renderer);
@@ -419,6 +419,7 @@ async function init() {
     cinema.update(dt);
     nav.update(dt, window.innerWidth, window.innerHeight);
     sky.skyMesh.position.copy(camera.position);
+    terrainChunks.update(camera);
 
     if (useBloomPipeline) {
       renderPipeline.render();

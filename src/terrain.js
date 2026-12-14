@@ -5,6 +5,8 @@ import {
   select,
   attributeArray,
   textureStore,
+  textureLevel,
+  uv,
   instanceIndex,
   float,
   vec2,
@@ -35,8 +37,8 @@ import {
   METERS_PER_UNIT
 } from './peaks.js';
 
-export const TEX_W = 2048;
-export const TEX_H = 1536;
+export const TEX_W = 3072;
+export const TEX_H = 2048;
 
 /**
  * Quintic C2 value noise with analytical derivatives: vec3(val, dval/dx, dval/dz).
@@ -322,8 +324,119 @@ export function computePeakWorldPositions(segments) {
 }
 
 /**
- * Create and populate the 2048x1536 procedural terrain texture using a TSL Compute Shader
- * on WebGPU (or deterministic CPU DataTexture fallback on WebGL2).
+ * Shared TSL heightfield evaluation used by both WebGPU compute and WebGL2 GPU render-to-texture.
+ */
+function buildTerrainSampleNode(wx, wz, segCount, fetchSegPair, troughCount, fetchTroughPair) {
+  const w1x = noise2GradTSL(vec2(wx.mul(0.030).add(4.1), wz.mul(0.030).sub(2.7))).x;
+  const w2x = noise2GradTSL(vec2(wx.mul(0.082).sub(1.7), wz.mul(0.082).add(5.3))).x;
+  const w1z = noise2GradTSL(vec2(wx.mul(0.030).sub(9.3), wz.mul(0.030).add(6.4))).x;
+  const w2z = noise2GradTSL(vec2(wx.mul(0.082).add(8.1), wz.mul(0.082).sub(3.9))).x;
+
+  const p = vec2(
+    wx.add(w1x.sub(0.5).mul(6.8)).add(w2x.sub(0.5).mul(2.4)),
+    wz.add(w1z.sub(0.5).mul(6.8)).add(w2z.sub(0.5).mul(2.4))
+  );
+
+  const baseH = float(0.0).toVar();
+  const crestAcc = float(0.0).toVar();
+
+  Loop(segCount, ({ i }) => {
+    const [s0, s1] = fetchSegPair(i);
+
+    const a = s0.xy;
+    const h0 = s0.z;
+    const flankL = s0.w;
+    const b = s1.xy;
+    const h1 = s1.z;
+    const flankR = s1.w;
+
+    const ab = b.sub(a);
+    const abLen = max(length(ab), 0.001);
+    const dir = ab.div(abLen);
+
+    const rel = p.sub(a);
+    const along = dot(rel, dir);
+    const t = clamp(along.div(abLen), 0.0, 1.0);
+    const perp = rel.y.mul(dir.x).sub(rel.x.mul(dir.y));
+    const beyond = abs(along.sub(t.mul(abLen)));
+
+    const flank = select(perp.lessThan(0.0), flankL, flankR);
+    const endFlank = flankL.add(flankR).mul(0.58);
+    const dnPerp = perp.div(flank);
+    const dnBeyond = beyond.div(endFlank);
+    const d = sqrt(dnPerp.mul(dnPerp).add(dnBeyond.mul(dnBeyond)).add(0.006));
+
+    const ridgeBaseH = mix(h0, h1, t);
+    const atten = exp(pow(d, 0.89).mul(-0.96)).div(float(1.0).add(d.mul(d).mul(0.22)));
+    const hSeg = ridgeBaseH.mul(atten);
+
+    const k = float(0.92);
+    const smH = clamp(float(0.5).add(hSeg.sub(baseH).mul(0.5 / 0.92)), 0.0, 1.0);
+    baseH.assign(mix(baseH, hSeg, smH).add(smH.mul(float(1.0).sub(smH)).mul(k)));
+
+    const alongMask = select(
+      beyond.lessThan(1.5),
+      float(1.0),
+      exp(pow(beyond.sub(1.5).div(flank.mul(0.65)), 2.0).negate())
+    );
+    const c = exp(pow(abs(perp).div(flank.mul(0.26)), 1.35).negate())
+      .mul(alongMask)
+      .mul(min(1.0, hSeg.div(20.0)));
+    crestAcc.assign(max(crestAcc, c));
+  });
+
+  const troughCarve = float(0.0).toVar();
+  Loop(troughCount, ({ i }) => {
+    const [g0, g1] = fetchTroughPair(i);
+
+    const a = g0.xy;
+    const b = g0.zw;
+    const width = g1.x;
+    const depth = g1.y;
+
+    const ab = b.sub(a);
+    const abLen = max(length(ab), 0.001);
+    const dir = ab.div(abLen);
+    const rel = vec2(wx, wz).sub(a);
+    const t = clamp(dot(rel, dir).div(abLen), 0.0, 1.0);
+    const closest = a.add(ab.mul(t));
+    const dist = length(vec2(wx, wz).sub(closest));
+    troughCarve.addAssign(depth.mul(exp(dist.mul(dist).div(width.mul(width)).negate())));
+  });
+
+  const rMacro = erodedRidgedFbmTSL(vec2(wx.mul(0.036).add(5.2), wz.mul(0.036).sub(4.8)));
+  const rCouloir = erodedRidgedFbmTSL(vec2(wx.mul(0.092).add(11.4), wz.mul(0.092).sub(7.8)));
+  const rCrag = erodedRidgedFbmTSL(vec2(wx.mul(0.24).sub(3.2), wz.mul(0.24).add(19.1)));
+
+  const rangeBelt = smoothstep(124.0, 28.0, abs(wz)).mul(smoothstep(204.0, 130.0, abs(wx)));
+  const foothills = rMacro.mul(7.6).mul(rangeBelt);
+
+  const slopeMask = smoothstep(1.8, 14.0, baseH);
+  const couloirCarve = rCouloir.sub(0.46).mul(4.9).mul(slopeMask)
+    .add(rCrag.sub(0.44).mul(2.0).mul(smoothstep(4.0, 20.0, baseH)));
+
+  const edgeX = smoothstep(WORLD_W * 0.5, WORLD_W * 0.40, abs(wx));
+  const edgeZ = smoothstep(WORLD_D * 0.5, WORLD_D * 0.38, abs(wz));
+  const edgeMask = edgeX.mul(edgeZ);
+
+  const kFoot = float(1.8);
+  const smFoot = clamp(float(0.5).add(foothills.sub(baseH).mul(0.5 / 1.8)), 0.0, 1.0);
+  const combined = mix(baseH, foothills, smFoot).add(smFoot.mul(float(1.0).sub(smFoot)).mul(kFoot));
+
+  const finalH = max(0.0, combined.add(couloirCarve).sub(troughCarve).mul(edgeMask));
+  const gully = clamp(float(0.52).sub(couloirCarve.mul(0.24)).add(troughCarve.mul(0.08)), 0.0, 1.0);
+  const snowBias = clamp(
+    smoothstep(8.5, 24.0, finalH).mul(0.78).add(gully.mul(0.36)).sub(crestAcc.mul(0.22)),
+    0.0,
+    1.0
+  );
+
+  return vec4(finalH, clamp(crestAcc.add(rCrag.mul(0.18).mul(slopeMask)), 0.0, 1.0), gully, snowBias);
+}
+
+/**
+ * Create and populate the 3072x2048 procedural terrain texture on the GPU
+ * (WebGPU Compute Shader or WebGL2 GPU RenderTarget quad).
  */
 export function buildTerrainField(renderer, segments) {
   const segCount = segments.length;
@@ -377,172 +490,185 @@ export function buildTerrainField(renderer, segments) {
       const wx = u.sub(0.5).mul(WORLD_W);
       const wz = v.sub(0.5).mul(WORLD_D);
 
-      const w1x = noise2GradTSL(vec2(wx.mul(0.030).add(4.1), wz.mul(0.030).sub(2.7))).x;
-      const w2x = noise2GradTSL(vec2(wx.mul(0.082).sub(1.7), wz.mul(0.082).add(5.3))).x;
-      const w1z = noise2GradTSL(vec2(wx.mul(0.030).sub(9.3), wz.mul(0.030).add(6.4))).x;
-      const w2z = noise2GradTSL(vec2(wx.mul(0.082).add(8.1), wz.mul(0.082).sub(3.9))).x;
-
-      const p = vec2(
-        wx.add(w1x.sub(0.5).mul(6.8)).add(w2x.sub(0.5).mul(2.4)),
-        wz.add(w1z.sub(0.5).mul(6.8)).add(w2z.sub(0.5).mul(2.4))
+      const sample = buildTerrainSampleNode(
+        wx,
+        wz,
+        segCount,
+        (i) => {
+          const idx = i.mul(2);
+          return [segBuffer.element(idx), segBuffer.element(idx.add(1))];
+        },
+        troughCount,
+        (i) => {
+          const idx = i.mul(2);
+          return [troughBuffer.element(idx), troughBuffer.element(idx.add(1))];
+        }
       );
 
-      const baseH = float(0.0).toVar();
-      const crestAcc = float(0.0).toVar();
-
-      Loop(segCount, ({ i }) => {
-        const idx = i.mul(2);
-        const s0 = segBuffer.element(idx);
-        const s1 = segBuffer.element(idx.add(1));
-
-        const a = s0.xy;
-        const h0 = s0.z;
-        const flankL = s0.w;
-        const b = s1.xy;
-        const h1 = s1.z;
-        const flankR = s1.w;
-
-        const ab = b.sub(a);
-        const abLen = max(length(ab), 0.001);
-        const dir = ab.div(abLen);
-
-        const rel = p.sub(a);
-        const along = dot(rel, dir);
-        const t = clamp(along.div(abLen), 0.0, 1.0);
-        const perp = rel.y.mul(dir.x).sub(rel.x.mul(dir.y));
-        const beyond = abs(along.sub(t.mul(abLen)));
-
-        const flank = select(perp.lessThan(0.0), flankL, flankR);
-        const endFlank = flankL.add(flankR).mul(0.58);
-        const dnPerp = perp.div(flank);
-        const dnBeyond = beyond.div(endFlank);
-        const d = sqrt(dnPerp.mul(dnPerp).add(dnBeyond.mul(dnBeyond)).add(0.006));
-
-        const ridgeBaseH = mix(h0, h1, t);
-        const atten = exp(pow(d, 0.89).mul(-0.96)).div(float(1.0).add(d.mul(d).mul(0.22)));
-        const hSeg = ridgeBaseH.mul(atten);
-
-        const k = float(0.92);
-        const smH = clamp(float(0.5).add(hSeg.sub(baseH).mul(0.5 / 0.92)), 0.0, 1.0);
-        baseH.assign(mix(baseH, hSeg, smH).add(smH.mul(float(1.0).sub(smH)).mul(k)));
-
-        const alongMask = select(
-          beyond.lessThan(1.5),
-          float(1.0),
-          exp(pow(beyond.sub(1.5).div(flank.mul(0.65)), 2.0).negate())
-        );
-        const c = exp(pow(abs(perp).div(flank.mul(0.26)), 1.35).negate())
-          .mul(alongMask)
-          .mul(min(1.0, hSeg.div(20.0)));
-        crestAcc.assign(max(crestAcc, c));
-      });
-
-      // Glacial trough carving
-      const troughCarve = float(0.0).toVar();
-      Loop(troughCount, ({ i }) => {
-        const idx = i.mul(2);
-        const g0 = troughBuffer.element(idx);
-        const g1 = troughBuffer.element(idx.add(1));
-
-        const a = g0.xy;
-        const b = g0.zw;
-        const width = g1.x;
-        const depth = g1.y;
-
-        const ab = b.sub(a);
-        const abLen = max(length(ab), 0.001);
-        const dir = ab.div(abLen);
-        const rel = vec2(wx, wz).sub(a);
-        const t = clamp(dot(rel, dir).div(abLen), 0.0, 1.0);
-        const closest = a.add(ab.mul(t));
-        const dist = length(vec2(wx, wz).sub(closest));
-        troughCarve.addAssign(depth.mul(exp(dist.mul(dist).div(width.mul(width)).negate())));
-      });
-
-      const rMacro = erodedRidgedFbmTSL(vec2(wx.mul(0.036).add(5.2), wz.mul(0.036).sub(4.8)));
-      const rCouloir = erodedRidgedFbmTSL(vec2(wx.mul(0.092).add(11.4), wz.mul(0.092).sub(7.8)));
-      const rCrag = erodedRidgedFbmTSL(vec2(wx.mul(0.24).sub(3.2), wz.mul(0.24).add(19.1)));
-
-      const rangeBelt = smoothstep(124.0, 28.0, abs(wz)).mul(smoothstep(204.0, 130.0, abs(wx)));
-      const foothills = rMacro.mul(7.6).mul(rangeBelt);
-
-      const slopeMask = smoothstep(1.8, 14.0, baseH);
-      const couloirCarve = rCouloir.sub(0.46).mul(4.9).mul(slopeMask)
-        .add(rCrag.sub(0.44).mul(2.0).mul(smoothstep(4.0, 20.0, baseH)));
-
-      const edgeX = smoothstep(WORLD_W * 0.5, WORLD_W * 0.40, abs(wx));
-      const edgeZ = smoothstep(WORLD_D * 0.5, WORLD_D * 0.38, abs(wz));
-      const edgeMask = edgeX.mul(edgeZ);
-
-      const kFoot = float(1.8);
-      const smFoot = clamp(float(0.5).add(foothills.sub(baseH).mul(0.5 / 1.8)), 0.0, 1.0);
-      const combined = mix(baseH, foothills, smFoot).add(smFoot.mul(float(1.0).sub(smFoot)).mul(kFoot));
-
-      const finalH = max(0.0, combined.add(couloirCarve).sub(troughCarve).mul(edgeMask));
-      const gully = clamp(float(0.52).sub(couloirCarve.mul(0.24)).add(troughCarve.mul(0.08)), 0.0, 1.0);
-      const snowBias = clamp(
-        smoothstep(8.5, 24.0, finalH).mul(0.78).add(gully.mul(0.36)).sub(crestAcc.mul(0.22)),
-        0.0,
-        1.0
-      );
-
-      textureStore(
-        storageTexture,
-        uvec2(ix, iy),
-        vec4(finalH, clamp(crestAcc.add(rCrag.mul(0.18).mul(slopeMask)), 0.0, 1.0), gully, snowBias)
-      );
+      textureStore(storageTexture, uvec2(ix, iy), sample);
     })().compute(TEX_W * TEX_H, [64]);
 
     renderer.compute(computeTerrain);
     return { texture: storageTexture, usedCompute: true, texW: TEX_W, texH: TEX_H };
   }
 
-  // Deterministic CPU fallback for WebGL2 (1024x768 HalfFloat for fast startup & filtering)
-  const fbW = 1024;
-  const fbH = 768;
-  const data = new Uint16Array(fbW * fbH * 4);
-  const toHalf = THREE.DataUtils.toHalfFloat;
-  for (let iy = 0; iy < fbH; iy++) {
-    const v = (iy + 0.5) / fbH;
-    const wz = (v - 0.5) * WORLD_D;
-    for (let ix = 0; ix < fbW; ix++) {
-      const u = (ix + 0.5) / fbW;
-      const wx = (u - 0.5) * WORLD_W;
-      const sample = evaluateTerrainCPU(wx, wz, segments);
-      const idx = (iy * fbW + ix) * 4;
-      data[idx + 0] = toHalf(sample.height);
-      data[idx + 1] = toHalf(sample.crest);
-      data[idx + 2] = toHalf(sample.gully);
-      data[idx + 3] = toHalf(sample.snowBias);
-    }
-  }
+  // GPU Render-to-Texture path for WebGL2 (instant startup at full 3072x2048 resolution)
+  const segTex = new THREE.DataTexture(segData, 2, segCount, THREE.RGBAFormat, THREE.FloatType);
+  segTex.magFilter = THREE.NearestFilter;
+  segTex.minFilter = THREE.NearestFilter;
+  segTex.flipY = false;
+  segTex.needsUpdate = true;
 
-  const dataTexture = new THREE.DataTexture(data, fbW, fbH, THREE.RGBAFormat, THREE.HalfFloatType);
-  dataTexture.magFilter = THREE.LinearFilter;
-  dataTexture.minFilter = THREE.LinearFilter;
-  dataTexture.wrapS = THREE.ClampToEdgeWrapping;
-  dataTexture.wrapT = THREE.ClampToEdgeWrapping;
-  dataTexture.flipY = false;
-  dataTexture.needsUpdate = true;
+  const troughTex = new THREE.DataTexture(troughData, 2, troughCount, THREE.RGBAFormat, THREE.FloatType);
+  troughTex.magFilter = THREE.NearestFilter;
+  troughTex.minFilter = THREE.NearestFilter;
+  troughTex.flipY = false;
+  troughTex.needsUpdate = true;
 
-  return { texture: dataTexture, usedCompute: false, texW: fbW, texH: fbH };
+  const rt = new THREE.RenderTarget(TEX_W, TEX_H, {
+    type: THREE.HalfFloatType,
+    format: THREE.RGBAFormat,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    wrapS: THREE.ClampToEdgeWrapping,
+    wrapT: THREE.ClampToEdgeWrapping,
+    depthBuffer: false,
+    stencilBuffer: false
+  });
+  rt.texture.flipY = false;
+
+  const bakeMat = new THREE.MeshBasicNodeMaterial();
+  bakeMat.toneMapped = false;
+  bakeMat.depthTest = false;
+  bakeMat.depthWrite = false;
+  bakeMat.colorNode = Fn(() => {
+    const uvPos = uv();
+    const wx = uvPos.x.sub(0.5).mul(WORLD_W);
+    // WebGL2 RenderTarget textures are Y-flipped on subsequent sampling by Three.js TSL
+    const wz = float(0.5).sub(uvPos.y).mul(WORLD_D);
+
+    return buildTerrainSampleNode(
+      wx,
+      wz,
+      segCount,
+      (i) => {
+        const vCoord = i.toFloat().add(0.5).div(segCount);
+        return [
+          textureLevel(segTex, vec2(0.25, vCoord), 0),
+          textureLevel(segTex, vec2(0.75, vCoord), 0)
+        ];
+      },
+      troughCount,
+      (i) => {
+        const vCoord = i.toFloat().add(0.5).div(troughCount);
+        return [
+          textureLevel(troughTex, vec2(0.25, vCoord), 0),
+          textureLevel(troughTex, vec2(0.75, vCoord), 0)
+        ];
+      }
+    );
+  })();
+
+  const quadGeo = new THREE.PlaneGeometry(2, 2);
+  const quadMesh = new THREE.Mesh(quadGeo, bakeMat);
+  const rtScene = new THREE.Scene();
+  rtScene.add(quadMesh);
+  const rtCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+  const prevTarget = renderer.getRenderTarget();
+  renderer.setRenderTarget(rt);
+  renderer.render(rtScene, rtCam);
+  renderer.setRenderTarget(prevTarget);
+
+  quadGeo.dispose();
+  bakeMat.dispose();
+  segTex.dispose();
+  troughTex.dispose();
+
+  return { texture: rt.texture, usedCompute: true, texW: TEX_W, texH: TEX_H };
 }
 
 /**
- * Split the range into an 8x5 grid of frustum-culled terrain chunks with accurate
- * world-space bounding volumes so off-screen mountains are skipped completely.
+ * Create a centered XZ plane geometry with border skirts (aSkirt = 1.0) so multi-LOD
+ * chunks never show T-junction seams.
+ */
+function createSkirtedChunkGeometry(chunkW, chunkD, segX, segZ) {
+  const baseGeo = new THREE.PlaneGeometry(chunkW, chunkD, segX, segZ);
+  baseGeo.rotateX(-Math.PI / 2);
+
+  const posAttr = baseGeo.attributes.position;
+  const baseVertCount = posAttr.count;
+  const cols = segX + 1;
+  const rows = segZ + 1;
+
+  // Perimeter ring indices in clockwise order around the chunk
+  const ring = [];
+  for (let c = 0; c < cols; c++) ring.push(c);
+  for (let r = 1; r < rows; r++) ring.push(r * cols + (cols - 1));
+  for (let c = cols - 2; c >= 0; c--) ring.push((rows - 1) * cols + c);
+  for (let r = rows - 2; r >= 1; r--) ring.push(r * cols);
+
+  const ringCount = ring.length;
+  const totalVerts = baseVertCount + ringCount;
+  const positions = new Float32Array(totalVerts * 3);
+  positions.set(posAttr.array);
+
+  const skirtFlags = new Float32Array(totalVerts);
+  for (let i = 0; i < ringCount; i++) {
+    const srcIdx = ring[i];
+    const dstIdx = baseVertCount + i;
+    positions[dstIdx * 3 + 0] = positions[srcIdx * 3 + 0];
+    positions[dstIdx * 3 + 1] = positions[srcIdx * 3 + 1];
+    positions[dstIdx * 3 + 2] = positions[srcIdx * 3 + 2];
+    skirtFlags[dstIdx] = 1.0;
+  }
+
+  const baseIndices = baseGeo.index.array;
+  const indices = new Uint32Array(baseIndices.length + ringCount * 6);
+  indices.set(baseIndices);
+
+  let ptr = baseIndices.length;
+  for (let i = 0; i < ringCount; i++) {
+    const next = (i + 1) % ringCount;
+    const t0 = ring[i];
+    const t1 = ring[next];
+    const b0 = baseVertCount + i;
+    const b1 = baseVertCount + next;
+    indices[ptr++] = t0;
+    indices[ptr++] = b0;
+    indices[ptr++] = t1;
+    indices[ptr++] = t1;
+    indices[ptr++] = b0;
+    indices[ptr++] = b1;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('aSkirt', new THREE.BufferAttribute(skirtFlags, 1));
+  geo.setIndex(new THREE.BufferAttribute(indices, 1));
+  baseGeo.dispose();
+
+  return geo;
+}
+
+/**
+ * Split the range into an 8x5 grid of frustum-culled 3-LOD terrain chunks
+ * (256x256 near camera for 4x finer close-up ridges, 128x128 mid, 64x64 far).
  */
 export function buildTerrainChunks(segments, peaks, material) {
   const COLS = 8;
   const ROWS = 5;
-  const SEG_X = 128;
-  const SEG_Z = 128;
   const chunkW = WORLD_W / COLS;
   const chunkD = WORLD_D / ROWS;
+
+  const highGeo = createSkirtedChunkGeometry(chunkW, chunkD, 256, 256);
+  const medGeo = createSkirtedChunkGeometry(chunkW, chunkD, 128, 128);
+  const lowGeo = createSkirtedChunkGeometry(chunkW, chunkD, 64, 64);
 
   const group = new THREE.Group();
   group.name = 'terrain-chunks';
 
+  const chunks = [];
   for (let row = 0; row < ROWS; row++) {
     const minZ = -WORLD_D * 0.5 + row * chunkD;
     const cz = minZ + chunkD * 0.5;
@@ -573,22 +699,42 @@ export function buildTerrainChunks(segments, peaks, material) {
         }
       }
 
-      const geo = new THREE.PlaneGeometry(chunkW, chunkD, SEG_X, SEG_Z);
-      geo.rotateX(-Math.PI / 2);
-      geo.translate(cx, 0, cz);
-
-      geo.boundingBox = new THREE.Box3(
-        new THREE.Vector3(minX, -0.5, minZ),
-        new THREE.Vector3(minX + chunkW, maxH + 1.5, minZ + chunkD)
+      const worldBox = new THREE.Box3(
+        new THREE.Vector3(minX, -1.5, minZ),
+        new THREE.Vector3(minX + chunkW, maxH + 2.0, minZ + chunkD)
       );
-      geo.boundingSphere = new THREE.Sphere();
-      geo.boundingBox.getBoundingSphere(geo.boundingSphere);
 
-      const mesh = new THREE.Mesh(geo, material);
-      mesh.frustumCulled = true;
+      const mesh = new THREE.Mesh(medGeo, material);
+      mesh.position.set(cx, 0, cz);
+      // Skip Three.js per-mesh sphere cull because we perform exact worldBox frustum culling below
+      mesh.frustumCulled = false;
       group.add(mesh);
+
+      chunks.push({ mesh, worldBox });
     }
   }
 
-  return group;
+  const frustum = new THREE.Frustum();
+  const projScreenMatrix = new THREE.Matrix4();
+
+  function update(camera) {
+    camera.updateMatrixWorld();
+    projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    frustum.setFromProjectionMatrix(projScreenMatrix);
+
+    for (let i = 0; i < chunks.length; i++) {
+      const c = chunks[i];
+      const visible = frustum.intersectsBox(c.worldBox);
+      c.mesh.visible = visible;
+      if (!visible) continue;
+
+      const dist = c.worldBox.distanceToPoint(camera.position);
+      const nextGeo = dist < 85 ? highGeo : dist < 175 ? medGeo : lowGeo;
+      if (c.mesh.geometry !== nextGeo) {
+        c.mesh.geometry = nextGeo;
+      }
+    }
+  }
+
+  return { group, update };
 }

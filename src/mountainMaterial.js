@@ -14,6 +14,8 @@ import {
   vec4,
   positionLocal,
   positionWorld,
+  modelPosition,
+  attribute,
   cameraPosition,
   screenCoordinate,
   fwidth,
@@ -156,7 +158,7 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
     const gradX = float(0.0).toVar();
     const gradZ = float(0.0).toVar();
     const amp = float(0.44).toVar();
-    const cutoff = float(190.0).toVar();
+    const cutoff = float(420.0).toVar();
 
     Loop(6, () => {
       If(viewDist.greaterThanEqual(cutoff), () => {
@@ -167,14 +169,14 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
       const n = ng.x;
       const nSigned = n.mul(2.0).sub(1.0);
       const ridge = float(1.0).sub(abs(nSigned));
-      const blended = mix(n, ridge, 0.55);
+      const blended = mix(n, ridge, 0.65);
 
-      const lodWeight = smoothstep(cutoff, cutoff.mul(0.20), viewDist);
+      const lodWeight = smoothstep(cutoff, cutoff.mul(0.18), viewDist);
       const wAmp = amp.mul(lodWeight);
       sum.addAssign(blended.mul(wAmp));
 
       const sgn = select(nSigned.lessThan(0.0), float(-1.0), float(1.0));
-      const dBlended = float(0.45).sub(sgn.mul(1.10));
+      const dBlended = float(0.35).sub(sgn.mul(1.30));
       const gP = ng.yzw.mul(dBlended.mul(wAmp));
       gradX.addAssign(dot(gP, dpx));
       gradZ.addAssign(dot(gP, dpz));
@@ -194,15 +196,25 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
       const dzz = dpz.x.mul(1.14).add(dpz.z.mul(1.58)).sub(dpz.y.mul(0.44));
       dpz.assign(vec3(dzx, dzy, dzz));
 
-      amp.mulAssign(0.52);
+      amp.mulAssign(0.54);
       cutoff.mulAssign(0.50);
+    });
+
+    // Sub-meter granite crag & mineral micro-relief at close zoom
+    If(viewDist.lessThan(55.0), () => {
+      const wMicro = smoothstep(55.0, 6.0, viewDist).mul(0.11);
+      const gm = noise3Grad(posIn.mul(16.0));
+      sum.addAssign(gm.x.sub(0.5).mul(wMicro));
+      const mScale = float(16.0).mul(wMicro);
+      gradX.addAssign(gm.y.add(gm.z.mul(dHx)).mul(mScale));
+      gradZ.addAssign(gm.w.add(gm.z.mul(dHz)).mul(mScale));
     });
 
     return vec3(sum, gradX, gradZ);
   });
 
   /**
-   * Single-pass analytical sastrugi & snow grain for snowfields (only evaluated on snow).
+   * Single-pass analytical sastrugi, ice flutes & crisp snow grain for snowfields.
    */
   const snowDetailHRGrad = Fn(([pos3, viewDist]) => {
     const xz = pos3.xz;
@@ -215,23 +227,24 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
     const wave = sin(phaseArg).mul(0.5).add(0.5);
     const cosPhase = cos(phaseArg).mul(0.5);
 
-    const val = wave.mul(0.42).toVar();
-    const gx = cosPhase.mul(float(1.95).add(dWarpX)).mul(0.42).toVar();
-    const gz = cosPhase.mul(float(0.75).add(dWarpZ)).mul(0.42).toVar();
+    const val = wave.mul(0.36).toVar();
+    const gx = cosPhase.mul(float(1.95).add(dWarpX)).mul(0.36).toVar();
+    const gz = cosPhase.mul(float(0.75).add(dWarpZ)).mul(0.36).toVar();
 
-    If(viewDist.lessThan(90.0), () => {
-      const w1 = smoothstep(90.0, 14.0, viewDist).mul(0.35);
-      const f1 = noise3Grad(pos3.mul(3.8));
+    // Crisp wind-packed snow & vertical serac flutes
+    If(viewDist.lessThan(135.0), () => {
+      const w1 = smoothstep(135.0, 18.0, viewDist).mul(0.38);
+      const f1 = noise3Grad(pos3.mul(4.5));
       val.addAssign(f1.x.mul(w1));
-      gx.addAssign(f1.y.mul(3.8).mul(w1));
-      gz.addAssign(f1.w.mul(3.8).mul(w1));
+      gx.addAssign(f1.y.mul(4.5).mul(w1));
+      gz.addAssign(f1.w.mul(4.5).mul(w1));
 
-      If(viewDist.lessThan(34.0), () => {
-        const w2 = smoothstep(34.0, 5.0, viewDist).mul(0.23);
-        const f2 = noise3Grad(pos3.mul(14.0));
+      If(viewDist.lessThan(52.0), () => {
+        const w2 = smoothstep(52.0, 6.0, viewDist).mul(0.26);
+        const f2 = noise3Grad(pos3.mul(16.0));
         val.addAssign(f2.x.mul(w2));
-        gx.addAssign(f2.y.mul(14.0).mul(w2));
-        gz.addAssign(f2.w.mul(14.0).mul(w2));
+        gx.addAssign(f2.y.mul(16.0).mul(w2));
+        gz.addAssign(f2.w.mul(16.0).mul(w2));
       });
     });
 
@@ -273,10 +286,14 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
   const material = new THREE.MeshBasicNodeMaterial();
 
   material.positionNode = Fn(() => {
-    const uvPos = worldToUV(positionLocal.xz);
+    const worldXZ = positionLocal.xz.add(modelPosition.xz);
+    const uvPos = worldToUV(worldXZ);
     const h = textureLevel(terrainTexture, uvPos, 0).r;
-    const micro = noise2(positionLocal.xz.mul(1.25)).sub(0.5).mul(0.24).mul(smoothstep(5.0, 26.0, h));
-    return vec3(positionLocal.x, max(0.0, h.add(micro)), positionLocal.z);
+    const n1 = noise2(worldXZ.mul(1.25)).sub(0.5);
+    const n2 = float(1.0).sub(abs(noise2(worldXZ.mul(3.2)).mul(2.0).sub(1.0))).sub(0.5);
+    const micro = n1.mul(0.24).add(n2.mul(0.11)).mul(smoothstep(4.0, 24.0, h));
+    const skirtDrop = attribute('aSkirt', 'float').mul(1.4);
+    return vec3(positionLocal.x, max(0.0, h.add(micro)).sub(skirtDrop), positionLocal.z);
   })();
 
   material.colorNode = Fn(() => {
@@ -352,15 +369,23 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
 
     const hazeColor = mix(exactSkyAtRay, skyUniforms.uSkyHorizon, float(0.12).mul(borderKeep));
 
-    // 3D rock & strata detail (single-pass analytical gradient, skipped on border/far terrain)
+    // 3D rock & strata detail (single-pass analytical gradient, active out to 420 units)
     const pos3 = vec3(xz.x, h, xz.y);
     const rRes = vec3(0.38, 0.0, 0.0).toVar();
-    If(borderKeep.greaterThan(0.005).and(viewDist.lessThan(190.0)), () => {
+    If(borderKeep.greaterThan(0.005), () => {
       rRes.assign(rockDetail3DGrad(pos3, dHx, dHz, viewDist));
     });
     const rC = rRes.x;
 
-    const detailElev = h.add(rC.sub(0.38).mul(0.5));
+    // Sedimentary/metamorphic strata bedding ledges + close-up analytical normal perturbation
+    const strataFade = smoothstep(155.0, 22.0, viewDist);
+    const strataPhase = pos3.y.mul(4.4).add(pos3.x.mul(0.24)).sub(pos3.z.mul(0.20)).add(rC.mul(5.2));
+    const strataWave = sin(strataPhase);
+    const strataD = cos(strataPhase).mul(strataFade).mul(0.14);
+    const rGx = rRes.y.add(strataD.mul(float(4.4).mul(dHx).add(0.24).add(rRes.y.mul(5.2))));
+    const rGz = rRes.z.add(strataD.mul(float(4.4).mul(dHz).sub(0.20).add(rRes.z.mul(5.2))));
+
+    const detailElev = h.add(rC.sub(0.38).mul(0.55));
     const elevM = float(BASE_ELEVATION_M).add(detailElev.mul(METERS_PER_UNIT));
 
     // Regional real-world geological signatures
@@ -375,41 +400,43 @@ export function createMountainMaterial(terrainTexture, skyUniforms, texW = TEX_W
     const jetScour = clamp(eastAspect.negate(), 0.0, 1.0).mul(0.14).mul(smoothstep(7400.0, 8700.0, elevM));
     const leewardSnow = clamp(eastAspect, 0.0, 1.0).mul(0.18).mul(everestRegion.add(0.45));
 
-    // Realistic Himalayan snowline: clings on slopes up to ~52° & in gullies, sheds on sheer walls
+    // Crisp Himalayan snowline: clings on slopes up to ~52° & in gullies, sheds on sheer rock
     const snowLine = smoothstep(4250.0, 5450.0, elevM);
     const slopeKeepSnow = float(1.0).sub(smoothstep(0.28, 0.68, macroSlope));
     const snowScore = snowLine
       .mul(slopeKeepSnow.add(gully.mul(0.50)).add(snowBias.mul(0.26)).add(leewardSnow))
       .sub(crest.mul(0.18))
       .sub(jetScour)
-      .add(rC.sub(0.38).mul(0.28));
-    const snowMask = smoothstep(0.38, 0.52, snowScore);
+      .add(rC.sub(0.38).mul(0.32));
+    const snowMask = smoothstep(0.41, 0.49, snowScore);
 
     // Snow detail evaluated ONLY on snow-covered pixels within detail range
     const sRes = vec3(0.5, 0.0, 0.0).toVar();
-    If(borderKeep.greaterThan(0.005).and(snowMask.greaterThan(0.005)).and(viewDist.lessThan(160.0)), () => {
+    If(borderKeep.greaterThan(0.005).and(snowMask.greaterThan(0.005)).and(viewDist.lessThan(180.0)), () => {
       sRes.assign(snowDetailHRGrad(pos3, viewDist));
     });
     const sC = sRes.x;
 
-    // Micro-normals from analytical derivatives
-    const rockAmp = smoothstep(0.5, 6.0, h).mul(0.68);
-    const snowAmp = float(0.14);
-    const ndx = mix(rRes.y.mul(rockAmp), sRes.y.mul(snowAmp), snowMask);
-    const ndz = mix(rRes.z.mul(rockAmp), sRes.z.mul(snowAmp), snowMask);
+    // Chiseled granite micro-normals on rock; crisp sastrugi/flutes on snow
+    const rockAmp = smoothstep(0.4, 5.0, h).mul(1.02);
+    const snowAmp = float(0.26);
+    const ndx = mix(rGx.mul(rockAmp), sRes.y.mul(snowAmp), snowMask);
+    const ndz = mix(rGz.mul(rockAmp), sRes.z.mul(snowAmp), snowMask);
     const n = normalize(vec3(dHx.add(ndx).negate(), 1.0, dHz.add(ndz).negate()));
 
     const phase = skyUniforms.uPhase;
     const litNatural = vec3(hazeColor).toVar();
 
     If(borderKeep.greaterThan(0.005), () => {
-      const rockFractureShadow = smoothstep(0.10, 0.52, rC);
-      const microAO = mix(float(0.60).add(rockFractureShadow.mul(0.40)), float(1.0), snowMask).mul(creviceAO);
+      const rockFractureShadow = smoothstep(0.08, 0.54, rC).mul(
+        float(1.0).sub(smoothstep(0.4, 0.95, strataWave).mul(0.14).mul(strataFade))
+      );
+      const microAO = mix(float(0.52).add(rockFractureShadow.mul(0.48)), float(1.0), snowMask).mul(creviceAO);
 
       // Geological rock colors per massif
-      const baseDark = mix(vec3(0.065, 0.075, 0.095), vec3(0.045, 0.05, 0.065), max(k2Region, makaluRegion));
-      const baseLight = mix(vec3(0.21, 0.21, 0.24), vec3(0.32, 0.30, 0.28), dhaulagiriRegion);
-      const graniteCol = mix(baseDark, baseLight, clamp(rC.mul(1.35), 0.0, 1.0)).toVar();
+      const baseDark = mix(vec3(0.055, 0.065, 0.085), vec3(0.038, 0.044, 0.058), max(k2Region, makaluRegion));
+      const baseLight = mix(vec3(0.23, 0.23, 0.26), vec3(0.34, 0.32, 0.30), dhaulagiriRegion);
+      const graniteCol = mix(baseDark, baseLight, clamp(rC.mul(1.42), 0.0, 1.0)).toVar();
 
       // Everest & Lhotse: Black Band (~7,850m) + ochre Yellow Band (~8,250m)
       const yellowBandMask = float(1.0).sub(smoothstep(0.0, 210.0, abs(elevM.sub(8240.0)))).mul(everestRegion);
